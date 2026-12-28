@@ -1,185 +1,223 @@
+import "mapbox-gl/dist/mapbox-gl.css";
 import "./app.css";
-import { useState, useEffect } from "react";
-import Map, { Marker, Source, Layer } from 'react-map-gl';
-import * as turf from '@turf/turf';
-import { FaMapMarkerAlt, FaPlane } from "react-icons/fa";
-import ProgressBar from "./components/ProgressBar";
+import { useEffect, useMemo, useRef, useState } from "react";
+import Map, { Layer, Marker, NavigationControl, Source } from "react-map-gl";
+import CoordinateFields from "./components/CoordinateFields";
+import DroneIcon from "./components/DroneIcon";
+import { boundsOf, buildRoute, checkPlan, headingAt, pathUntil, positionAt } from "./route";
+
+const mapLib = import("mapbox-gl");
+
+const DEFAULT_PLAN = {
+  from: { lat: "28.6448", lng: "77.216721" },
+  to: { lat: "28.381735", lng: "77.296139" },
+  seconds: "5",
+};
+
+const FIT = { padding: 70, maxZoom: 15 };
+
+const plannedLine = {
+  id: "planned",
+  type: "line",
+  layout: { "line-cap": "round" },
+  paint: { "line-color": "#b0206b", "line-width": 3, "line-dasharray": [1, 2] },
+};
+
+const flownLine = {
+  id: "flown",
+  type: "line",
+  layout: { "line-cap": "round", "line-join": "round" },
+  paint: { "line-color": "#b0206b", "line-width": 5 },
+};
+
+const formatKm = (km) => (km < 10 ? km.toFixed(2) : km.toFixed(1));
 
 const App = () => {
-  const [origin, setOrigin] = useState({
-    longitude: 77.216721,
-    latitude: 28.644800,
-  });
-  const [originPoint, setOriginPoint] = useState({
-    longitude: 77.216721,
-    latitude: 28.644800,
-  });
-  const [viewport, setViewport] = useState({
-    longitude: 77.216721,
-    latitude: 28.644800,
-  })
-  const [dest, setDest] = useState({
-    latitude: 28.381735,
-    longitude: 77.296139,
-  });
-  const [givenTime, setGivenTime] = useState(5000);
+  const [plan, setPlan] = useState(DEFAULT_PLAN);
+  const [route, setRoute] = useState(() => buildRoute(DEFAULT_PLAN.from, DEFAULT_PLAN.to));
+  const [progress, setProgress] = useState(0);
+  const [flying, setFlying] = useState(false);
+  const [mapState, setMapState] = useState("loading");
+  const mapRef = useRef(null);
 
-  const [counter, setCounter] = useState(0);
-  const [running, setRunning] = useState(false);
+  const error = checkPlan(plan);
+  const seconds = error ? 0 : Number(plan.seconds);
+  const [lng, lat] = positionAt(route, progress);
+  const heading = headingAt(route, progress);
 
-  const route = {
-    'type': 'FeatureCollection',
-    'features': [
-      {
-        'type': 'Feature',
-        'geometry': {
-          'type': 'LineString',
-          'coordinates': [[originPoint?.longitude, originPoint?.latitude], [dest?.longitude, dest?.latitude]]
-        }
-      }
-    ]
-  };
-  const layerStyle = {
-    'id': 'route',
-    'source': 'route',
-    'type': 'line',
-    'paint': {
-      'line-width': 5,
-      'line-color': '#90EE90'
-    }
+  const planned = useMemo(() => pathUntil(route, 1), [route]);
+  const flown = useMemo(() => pathUntil(route, progress), [route, progress]);
+
+  useEffect(() => {
+    if (!flying) return;
+    let frame;
+    let last = performance.now();
+    const tick = (now) => {
+      const step = Math.max(0, now - last) / (seconds * 1000);
+      last = now;
+      setProgress((p) => Math.min(1, p + step));
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [flying, seconds]);
+
+  useEffect(() => {
+    if (progress >= 1) setFlying(false);
+  }, [progress]);
+
+  const showRoute = (target = route) => {
+    mapRef.current?.fitBounds(boundsOf(target), { ...FIT, duration: 600 });
   };
 
-  const lineDistance = turf.length(route.features[0]);
-  const arc = [];
-  const steps = 100;
-  // to display arc between the two points
-  for (let i = 0; i < lineDistance; i += lineDistance / steps) {
-    const segment = turf.along(route.features[0], i);
-    arc.push(segment.geometry.coordinates);
-  }
-  route.features[0].geometry.coordinates = arc;
+  // A changed plan is a new flight, so the drone goes back to the start.
+  const updatePlan = (changes) => {
+    const next = { ...plan, ...changes };
+    setPlan(next);
+    setFlying(false);
+    setProgress(0);
+    if (!checkPlan(next)) setRoute(buildRoute(next.from, next.to));
+  };
+
+  const movePin = (name) => (e) => {
+    const { lng, lat } = e.lngLat.wrap();
+    updatePlan({ [name]: { lat: lat.toFixed(6), lng: lng.toFixed(6) } });
+  };
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    setRunning(true);
-    setOrigin(originPoint);
-    setCounter(0);
-  }
-  useEffect(() => {
-    if (running) {
-      const id = setInterval(() => {
-        if (counter <= arc.length - 1) {
-          setOrigin({ ...origin, longitude: arc[counter][0], latitude: arc[counter][1] });
-          setCounter(counter + 1);
-        }
-      }, givenTime / steps);
-      return () => clearInterval(id);
+    if (error) return;
+    if (flying) {
+      setFlying(false);
+      return;
     }
-    setRunning(false);
-  }, [counter, running]);
-
-
-  const handlePause = () => {
-    if (running) {
-      setRunning(false);
+    if (progress === 0 || progress >= 1) {
+      setProgress(0);
+      showRoute();
     }
-  }
+    setFlying(true);
+  };
 
-  const handlePlay = () => {
-    if (!running) {
-      setRunning(true);
-    }
-  }
+  const reset = () => {
+    setFlying(false);
+    setProgress(0);
+  };
+
+  let action = "Start flight";
+  if (flying) action = "Pause";
+  else if (progress >= 1) action = "Fly again";
+  else if (progress > 0) action = "Resume";
 
   return (
     <div className="app">
-      <h1 className="page-title">Drone Simulator</h1>
-
-      <form className="form-container" onSubmit={handleSubmit}>
-        <div className="input-wrapper">
-          <h3>Origin: </h3>
-          <div className="input-container">
-            <label className="form-label">Longitude</label>
-            <input name="originLng" placeholder="origin longitude" onChange={(e) => {
-              setOriginPoint({ ...originPoint, longitude: e.target.value });
-              setOrigin({ ...origin, longitude: e.target.value })
-            }} value={originPoint?.longitude} />
-          </div>
-          <div className="input-container">
-            <label className="form-label">Latitude</label>
-            <input name="originLat" placeholder="origin latitude" onChange={(e) => {
-              setOriginPoint({ ...originPoint, latitude: e.target.value });
-              setOrigin({ ...origin, latitude: e.target.value })
-            }} value={originPoint?.latitude} />
-          </div>
-        </div>
-        <div className="input-wrapper">
-          <h3>Destination : </h3>
-          <div className="input-container">
-            <label className="form-label">Longitude</label>
-            <input name="destLng" placeholder="dest longitude" onChange={(e) => {
-              setDest({ ...dest, longitude: e.target.value })
-            }} value={dest?.longitude} />
-          </div>
-          <div className="input-container">
-            <label className="form-label">Latitude </label>
-            <input name="destLat" placeholder="dest latitude"
-              onChange={(e) => {
-                setDest({ ...dest, latitude: e.target.value })
-              }} value={dest?.latitude} />
-          </div>
-        </div>
-        <div className="input-time-container input-container">
-          <label>Time(in millisecond) : </label>
-          <input placeholder="running time" value={givenTime} onChange={(e) => setGivenTime(e.target.value)} />
-        </div>
-        <div className="submit-btn-container">
-          <button className="submit-btn btn">
-            Simulate
-          </button>
-          <button disabled={running ? false : true} className={`btn pause-btn action-btn ${running ? "" : "disabled"}`} onClick={handlePause}>Pause</button>
-          <button disabled={running ? true : false} className={`btn pause-btn action-btn ${running ? "disabled" : ""}`} onClick={handlePlay}>Play</button>
-        </div>
-      </form>
-      <div className="progress-bar-container">
-        <h3>Progress : </h3>
-        <ProgressBar steps={steps} activeStep={counter} />
-      </div>
-      <div className="map-container">
-
+      <main className="map" aria-label="Flight map">
         <Map
-
-          zoom={9}
-          mapLib={import("mapbox-gl")}
-          {...viewport}
+          ref={mapRef}
+          mapLib={mapLib}
           mapboxAccessToken={process.env.REACT_APP_MAPBOX_API_KEY}
-          style={{ width: "100%", height: "60vh", border: "2px solid #000" }}
-          onMove={evt => setViewport(evt.viewState)}
-          mapStyle="mapbox://styles/safak/cknndpyfq268f17p53nmpwira"
-          transitionDuration="10"
+          initialViewState={{ bounds: boundsOf(route), fitBoundsOptions: FIT }}
+          mapStyle="mapbox://styles/mapbox/outdoors-v12"
+          onLoad={() => setMapState("ready")}
+          onError={() => setMapState((s) => (s === "ready" ? s : "failed"))}
         >
-          <Marker longitude={originPoint?.longitude} latitude={originPoint?.latitude} anchor="bottom" >
-            <FaMapMarkerAlt size={30} color="blue" />
-          </Marker>
-          {dest?.lat !== null && <Marker
-            latitude={dest?.latitude}
-            longitude={dest?.longitude}
-          >
-            <FaMapMarkerAlt size={30} color="red" />
-          </Marker>}
-          <Source id="my-data" type="geojson" data={route}>
-            <Layer {...layerStyle} />
+          <NavigationControl position="top-right" />
+          <Source id="planned-route" type="geojson" data={planned}>
+            <Layer {...plannedLine} />
           </Source>
+          <Source id="flown-route" type="geojson" data={flown}>
+            <Layer {...flownLine} />
+          </Source>
+          <Marker longitude={route.start[0]} latitude={route.start[1]} draggable onDragEnd={movePin("from")}>
+            <span className="pin pin-from" title="Drag to move the start" />
+          </Marker>
+          <Marker longitude={route.end[0]} latitude={route.end[1]} draggable onDragEnd={movePin("to")}>
+            <span className="pin pin-to" title="Drag to move the destination" />
+          </Marker>
           <Marker
-            latitude={origin?.latitude}
-            longitude={origin?.longitude}
+            longitude={lng}
+            latitude={lat}
+            rotation={heading}
+            rotationAlignment="map"
+            style={{ pointerEvents: "none" }}
           >
-            <FaPlane color="#000" size={20} />
+            <DroneIcon />
           </Marker>
         </Map>
-      </div>
-    </div >
-  )
-}
+        {mapState === "failed" && (
+          <p className="map-error">The map didn't load. Check your connection and refresh the page.</p>
+        )}
+      </main>
 
-export default App
+      <div className="panel">
+        <header>
+          <h1>Drone Simulator</h1>
+          <p>Set two points and watch the drone fly between them. You can also drag the pins on the map.</p>
+        </header>
+
+        <form onSubmit={handleSubmit} noValidate>
+          <CoordinateFields title="Start" name="from" point={plan.from} onChange={(from) => updatePlan({ from })} />
+          <CoordinateFields title="Destination" name="to" point={plan.to} onChange={(to) => updatePlan({ to })} />
+
+          <label className="time">
+            Flight time
+            <span>
+              <input
+                inputMode="decimal"
+                autoComplete="off"
+                value={plan.seconds}
+                onChange={(e) => updatePlan({ seconds: e.target.value })}
+              />
+              seconds
+            </span>
+          </label>
+
+          <p className="error" role="alert">{error}</p>
+
+          <div className="actions">
+            <button type="submit" className="primary" disabled={Boolean(error)}>{action}</button>
+            <button type="button" onClick={reset} disabled={progress === 0}>Reset</button>
+            <button type="button" onClick={() => showRoute()}>Fit route</button>
+          </div>
+        </form>
+
+        <section className="flight" aria-label="Flight progress">
+          <input
+            type="range"
+            min="0"
+            max="100"
+            step="0.1"
+            value={progress * 100}
+            style={{ "--flown": `${progress * 100}%` }}
+            aria-label="Position along the route"
+            aria-valuetext={`${Math.round(progress * 100)}% of the route`}
+            disabled={Boolean(error)}
+            onChange={(e) => {
+              setFlying(false);
+              setProgress(Number(e.target.value) / 100);
+            }}
+          />
+          <dl>
+            <div>
+              <dt>Flown</dt>
+              <dd>{formatKm(route.distance * progress)} of {formatKm(route.distance)} km</dd>
+            </div>
+            <div>
+              <dt>Time left</dt>
+              <dd>{error ? "–" : `${(seconds * (1 - progress)).toFixed(1)} s`}</dd>
+            </div>
+            <div>
+              <dt>Heading</dt>
+              <dd>{Math.round(heading) % 360}°</dd>
+            </div>
+            <div>
+              <dt>Position</dt>
+              <dd>{lat.toFixed(4)}, {lng.toFixed(4)}</dd>
+            </div>
+          </dl>
+        </section>
+      </div>
+    </div>
+  );
+};
+
+export default App;
